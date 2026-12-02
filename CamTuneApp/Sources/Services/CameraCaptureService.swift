@@ -13,6 +13,12 @@ final class CameraCaptureService {
     private var device: AVCaptureDevice?
     var sceneHandler: ((SceneMetrics) -> Void)?
 
+    /// The device the running preview session reads from, for suspension observation.
+    var activeDevice: AVCaptureDevice? { device }
+    /// True while macOS has paused the device (Continuity Camera: phone locked, moved
+    /// away or disconnected). Frames delivered in this state are a frozen placeholder.
+    var activeDeviceIsSuspended: Bool { device?.isSuspended ?? false }
+
     /// The iPhone over Continuity Camera, Ojo's primary camera since 2026-11-02
     /// (specs/ojo.md Camera Policy). Nil when the phone is not connected, so callers
     /// fall back to the Brio. Exactly one phone is required, as with the Brio.

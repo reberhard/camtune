@@ -246,8 +246,10 @@ final class AppState {
     var currentSettings = UVCSettings()
     var ranges: [String: UVCRange] = [:]
     var savedProfileExists = ProfileService.exists()
-    var isOptimizing = false
-    var isCalibrating = false
+    // A preview held open by a running operation is released the moment the last one ends
+    // (2026-12-02: closing the popover mid-check skipped stopPreview() and nothing retried it).
+    var isOptimizing = false { didSet { if oldValue && !isOptimizing { syncPreviewLifecycle() } } }
+    var isCalibrating = false { didSet { if oldValue && !isCalibrating { syncPreviewLifecycle() } } }
     var optimizationRound = 0
     var totalRounds = 2
     var lastAssessment: String?
@@ -261,12 +263,12 @@ final class AppState {
     var lastScene: SceneMetrics?
     var preCallLastChecked: Date?
     var preCallBlockingIssue: String?
-    var isChecking = false
+    var isChecking = false { didSet { if oldValue && !isChecking { syncPreviewLifecycle() } } }
     var autoCheckEnabled = false
     var detectedCallApp: String?
     var lastAutoCheckReason: String?
-    var isDeepRepairing = false
-    var isMeetingReadyRunning = false
+    var isDeepRepairing = false { didSet { if oldValue && !isDeepRepairing { syncPreviewLifecycle() } } }
+    var isMeetingReadyRunning = false { didSet { if oldValue && !isMeetingReadyRunning { syncPreviewLifecycle() } } }
     var notificationStatus = "Notifications unknown"
     var browserAutomationStatus = "Browser automation untested"
     var lightControlAvailable = false
@@ -304,6 +306,94 @@ final class AppState {
 
     private(set) var captureSession: AVCaptureSession?
     private let cameraService = CameraCaptureService()
+
+    // MARK: Preview demand (2026-12-02 incident)
+    // Ojo held the iPhone's Continuity Camera stream for 19.5 hours with the popover closed,
+    // so macOS deferred tearing down the disconnected phone and Zoom attached to its frozen,
+    // blurred placeholder. The preview now runs only while someone is looking at it.
+    private(set) var isPopoverOpen = false
+    private(set) var isMainPageVisible = true
+    var shouldRunPreview: Bool { isPopoverOpen && isMainPageVisible }
+    var hasActiveCameraOperation: Bool {
+        isOptimizing || isChecking || isCalibrating || isDeepRepairing || isMeetingReadyRunning
+    }
+    private(set) var isCameraSuspended = false
+    var isPreviewRunning: Bool { captureSession != nil || testPreviewRunning }
+    /// Test seams: replace opening/closing the real camera so the lifecycle can be checked
+    /// without hardware. `startPreview()` still enforces every guard before calling these.
+    var previewStartOverride: (() -> Bool)?
+    var previewStopOverride: (() -> Void)?
+    private var testPreviewRunning = false
+    private var suspensionObservation: NSKeyValueObservation?
+    private var sessionObservers: [NSObjectProtocol] = []
+
+    func setPopoverOpen(_ open: Bool) {
+        isPopoverOpen = open
+        syncPreviewLifecycle()
+    }
+
+    func setMainPageVisible(_ visible: Bool) {
+        isMainPageVisible = visible
+        syncPreviewLifecycle()
+    }
+
+    /// The one place that decides whether the camera preview should be running.
+    func syncPreviewLifecycle() {
+        if shouldRunPreview {
+            if activeCameraName != nil && !isPreviewRunning { startPreview() }
+        } else if !hasActiveCameraOperation && isPreviewRunning {
+            stopPreview()
+        }
+    }
+
+    /// The camera was paused (Continuity: phone locked, moved or disconnected) or resumed.
+    func handleCameraSuspensionChanged(_ suspended: Bool) {
+        isCameraSuspended = suspended
+        guard suspended else { return }
+        Diagnostics.shared.record("camera_suspended", usingIPhone ? "iPhone camera suspended" : "Camera suspended")
+        if !shouldRunPreview {
+            stopPreview()
+        } else {
+            assessmentGeneration = UUID()
+            hasLiveResult = false
+            preCallState = "unknown"
+            preCallReason = usingIPhone ? "iPhone camera paused or disconnected" : "Camera interrupted"
+        }
+    }
+
+    private func observeSuspension(device: AVCaptureDevice, session: AVCaptureSession) {
+        suspensionObservation = device.observe(\.isSuspended, options: [.initial, .new]) { [weak self] device, _ in
+            let suspended = device.isSuspended
+            Task { @MainActor in self?.handleCameraSuspensionChanged(suspended) }
+        }
+        let center = NotificationCenter.default
+        sessionObservers = [
+            center.addObserver(forName: AVCaptureSession.wasInterruptedNotification, object: session, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.handleCameraSuspensionChanged(true) }
+            },
+            center.addObserver(forName: AVCaptureSession.interruptionEndedNotification, object: session, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.handleCameraSuspensionChanged(self.cameraService.activeDeviceIsSuspended)
+                }
+            },
+            center.addObserver(forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: .main) { [weak self] note in
+                let message = (note.userInfo?[AVCaptureSessionErrorKey] as? NSError)?.localizedDescription ?? "unknown"
+                Task { @MainActor in
+                    Diagnostics.shared.record("camera_runtime_error", message)
+                    self?.handleCameraSuspensionChanged(true)
+                }
+            },
+        ]
+    }
+
+    private func removeSuspensionObservers() {
+        suspensionObservation?.invalidate()
+        suspensionObservation = nil
+        sessionObservers.forEach { NotificationCenter.default.removeObserver($0) }
+        sessionObservers = []
+        isCameraSuspended = false
+    }
 
     // Debounce UVC slider changes
     private var pendingUVCTask: Task<Void, Never>?
@@ -449,27 +539,33 @@ final class AppState {
     }
 
     /// A camera came or went. Once things settle, pick the camera again; if the
-    /// preview was showing, restart it on the camera that is there now.
+    /// popover is showing the preview, restart it on the camera that is there now.
     func cameraListChanged() {
         cameraChangeTask?.cancel()
         cameraChangeTask = Task { [weak self] in
             guard let settle = self?.cameraChangeSettle else { return }
             do { try await Task.sleep(for: settle) } catch { return }
             guard let self else { return }
-            if let hook = self.cameraRefreshOverride { await hook(); return }
-            let wasPreviewing = self.captureSession != nil
+            // Restart only if someone is looking: the old `wasPreviewing` check restarted
+            // the camera behind a closed popover after the Dec 1 phone rejoin.
             self.stopPreview()
-            await self.refreshCameras()
-            if wasPreviewing { self.startPreview() }
+            if let hook = self.cameraRefreshOverride { await hook() } else { await self.refreshCameras() }
+            self.syncPreviewLifecycle()
         }
     }
 
-    /// Start the camera preview (called when menu bar popover opens).
+    /// Start the camera preview. A no-op unless the popover's main page is showing;
+    /// call `syncPreviewLifecycle()` rather than this directly.
     func startPreview() {
-        guard captureSession == nil else { return }
+        guard shouldRunPreview else { return }
+        guard !isPreviewRunning else { return }
         previewStartedAt = Date()
         hasLiveResult = false
         previewWaitExpired = false
+        if let start = previewStartOverride {
+            testPreviewRunning = start()
+            return
+        }
         do {
             let avDevice: AVCaptureDevice?
             let cameraID: String
@@ -486,13 +582,18 @@ final class AppState {
             if let avDevice {
                 cameraService.sceneHandler = { [weak self] incoming in
                     guard let self else { return }
+                    // A suspended Continuity Camera keeps sending one frozen, blurred
+                    // placeholder; Ojo once rated it "fresh iPhone camera frame", green.
+                    if self.isCameraSuspended || self.cameraService.activeDeviceIsSuspended { return }
                     var scene = incoming
                     scene.cameraID = cameraID
                     self.lastScene = scene
                     self.lastSceneUpdatedAt = scene.measuredAt
                     self.refreshLivePreviewCheckIfNeeded(scene)
                 }
-                captureSession = try cameraService.startSession(device: avDevice)
+                let session = try cameraService.startSession(device: avDevice)
+                captureSession = session
+                observeSuspension(device: avDevice, session: session)
                 freshnessTask?.cancel()
                 freshnessTask = Task { [weak self] in
                     while !Task.isCancelled {
@@ -525,7 +626,7 @@ final class AppState {
         }
     }
 
-    /// Stop the camera preview (called when menu bar popover closes).
+    /// Stop the camera preview and release the camera (popover closed, More tools, sleep, quit).
     func stopPreview() {
         freshnessTask?.cancel()
         freshnessTask = nil
@@ -537,6 +638,11 @@ final class AppState {
         previewStartedAt = nil
         hasLiveResult = false
         previewWaitExpired = false
+        removeSuspensionObservers()
+        if testPreviewRunning {
+            testPreviewRunning = false
+            previewStopOverride?()
+        }
         guard captureSession != nil else { return }
         cameraService.stopSession()
         captureSession = nil
@@ -1215,7 +1321,7 @@ final class AppState {
                     NetworkQualityService.append(sample, inCall: inCall)
                     self?.network = sample
                 }
-                let open = self?.captureSession != nil
+                let open = self?.isPopoverOpen == true
                 try? await Task.sleep(for: .seconds(open ? 10 : 30))
             }
         }
