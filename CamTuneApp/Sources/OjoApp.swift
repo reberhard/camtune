@@ -3,13 +3,14 @@ import SwiftUI
 
 @MainActor
 @main
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private static var retainedDelegate: AppDelegate?
 
     private static let popoverHeight: CGFloat = 930
     private let appState = AppState()
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
+    private var sleepObservers: [NSObjectProtocol] = []
 
     static func main() {
         let app = NSApplication.shared
@@ -24,6 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Diagnostics.shared.record("startup", "Ojo started")
         AppState.clearPreviewState()
         installStatusItem()
+        observeSleep()
         appState.ensureLoginItem()
         // The camera is otherwise only discovered when the popover is first opened; the
         // scheduled check has to work for days without anyone opening it.
@@ -34,7 +36,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        appState.setPopoverOpen(false)
+        appState.stopPreview()
         AppState.clearPreviewState()
+    }
+
+    // The popover is the only source of truth for whether anyone is looking at the preview
+    // (SwiftUI onAppear/onDisappear missed closes and fired nothing for background restarts).
+    func popoverWillShow(_ notification: Notification) {
+        appState.setPopoverOpen(true)
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        appState.setPopoverOpen(false)
+    }
+
+    /// Never hold the camera across Mac or display sleep, even with the popover left open.
+    private func observeSleep() {
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification] {
+            sleepObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.releaseCameraForSleep() }
+            })
+        }
+    }
+
+    private func releaseCameraForSleep() {
+        if popover?.isShown == true { popover?.performClose(nil) }
+        appState.setPopoverOpen(false)
+        appState.stopPreview()
     }
 
     private func installStatusItem() {
@@ -57,6 +87,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let popover = NSPopover()
         popover.behavior = .transient
+        popover.delegate = self
         popover.contentSize = NSSize(width: 400, height: Self.popoverHeight)
         popover.contentViewController = NSHostingController(
             rootView: MenuContentView(state: appState)

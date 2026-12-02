@@ -27,15 +27,7 @@ struct MenuContentView: View {
         .onAppear {
             state.room.refresh()
         }
-        .onDisappear {
-            if !state.isOptimizing
-                && !state.isChecking
-                && !state.isCalibrating
-                && !state.isDeepRepairing
-                && !state.isMeetingReadyRunning {
-                state.stopPreview()
-            }
-        }
+        .onChange(of: page) { _, newPage in state.setMainPageVisible(newPage == .main) }
     }
 
     // MARK: Main page
@@ -60,23 +52,12 @@ struct MenuContentView: View {
         .scrollBounceBehavior(.basedOnSize)
         .scrollIndicators(.automatic)
         .frame(maxHeight: .infinity, alignment: .top)
-        // The preview is the point of the app, so it is always on while this page
-        // is showing, and off when the popover closes or you open More tools.
-        .onAppear { startPreviewIfReady() }
+        // The preview is on only while the popover is open on this page (AppState
+        // owns that decision; the popover delegate reports open/closed). The view
+        // only reports which page is showing.
+        .onAppear { state.setMainPageVisible(true) }
         // The camera is discovered after the popover first appears; start once it is known.
-        // Starting earlier raises a spurious "could not be matched" error.
-        .onChange(of: state.activeCameraName) { _, _ in startPreviewIfReady() }
-        .onDisappear {
-            if !state.isOptimizing && !state.isChecking && !state.isCalibrating
-                && !state.isDeepRepairing && !state.isMeetingReadyRunning {
-                state.stopPreview()
-            }
-        }
-    }
-
-    private func startPreviewIfReady() {
-        guard state.activeCameraName != nil else { return }
-        state.startPreview()
+        .onChange(of: state.activeCameraName) { _, _ in state.syncPreviewLifecycle() }
     }
 
     private func errorBanner(_ message: String) -> some View {
